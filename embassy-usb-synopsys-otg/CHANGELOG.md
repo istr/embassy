@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- next-header -->
 ## Unreleased - ReleaseDate
 
+- Add `dma`, a device driver on the core's internal buffer DMA. The core moves the packets between FIFO and RAM; endpoint stops and the requeue of a missed isochronous IN packet run on the core's interrupts instead of register polling. An isochronous endpoint can become a stream (`Endpoint::into_iso_stream` with an `IsoRing`): the interrupt handler receives into, or sends from, a ring of packets and arms the endpoint again itself, so no task runs per packet.
+- Add the `DIEPDMA` register and the `STSPHSRX` and `STPKTRX` bits of `DOEPINT` to `otg_v1`.
+
 ## 0.5.0 - 2026-12-07
 
 `embassy-usb-driver` 0.3 support, and many device and host fixes.

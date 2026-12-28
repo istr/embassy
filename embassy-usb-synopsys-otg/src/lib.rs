@@ -33,6 +33,8 @@ pub use crate::shared_raw_mutex::SharedRawMutex;
 
 pub mod otg_v1;
 
+pub mod dma;
+
 #[cfg(feature = "host")]
 pub mod host;
 
