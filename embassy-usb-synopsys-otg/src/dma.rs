@@ -45,6 +45,8 @@ const NO_LEN: u16 = u16::MAX;
 const NO_EP: u8 = u8::MAX;
 /// `armed_slot`: the armed packet is not in a ring slot.
 const NO_SLOT: u32 = u32::MAX;
+/// `threshold`: nobody waits for a fill level; the interrupt handler wakes nobody per packet.
+const NO_WAKE: u32 = u32::MAX;
 /// A frame number that is not known. DSTS.FNSOF has 14 bits.
 const NO_FRAME: u16 = u16::MAX;
 /// Iterations of the few waits that remain: the FIFO flushes and the stop of a stale transfer
@@ -220,7 +222,8 @@ struct StreamCore {
     armed_xfrsiz: AtomicU16,
     /// OUT: the frame of the last received packet, or [`NO_FRAME`].
     last_frame: AtomicU16,
-    /// Wake the application when this many packets (OUT) or free slots (IN) are there.
+    /// Wake the application when this many packets (OUT) or free slots (IN) are there; [`NO_WAKE`]
+    /// while it does not wait.
     threshold: AtomicU32,
     waker: AtomicWaker,
     packets: AtomicU32,
@@ -251,7 +254,7 @@ impl StreamCore {
             armed_slot: AtomicU32::new(NO_SLOT),
             armed_xfrsiz: AtomicU16::new(0),
             last_frame: AtomicU16::new(NO_FRAME),
-            threshold: AtomicU32::new(1),
+            threshold: AtomicU32::new(NO_WAKE),
             waker: AtomicWaker::new(),
             packets: AtomicU32::new(0),
             dropped: AtomicU32::new(0),
@@ -403,6 +406,7 @@ impl<const N: usize, const WORDS: usize> IsoRing<N, WORDS> {
             .store(interval.microframes().clamp(1, 0x8000) as u16, Ordering::Relaxed);
         c.interval_fs
             .store(interval.frames().clamp(1, 0x8000) as u16, Ordering::Relaxed);
+        c.threshold.store(NO_WAKE, Ordering::Relaxed);
         c.active.store(false, Ordering::Release);
         c
     }
@@ -466,7 +470,7 @@ impl IsoOutStream<'_> {
     pub async fn wait_available(&mut self, n: usize) -> Result<(), EndpointDisabledError> {
         let (core, ep) = (self.core, self.ep);
         core.threshold.store(n.max(1) as u32, Ordering::Relaxed);
-        poll_fn(|cx| {
+        let result = poll_fn(|cx| {
             core.waker.register(cx.waker());
             if core.fill() as usize >= n {
                 Poll::Ready(Ok(()))
@@ -476,7 +480,9 @@ impl IsoOutStream<'_> {
                 Poll::Pending
             }
         })
-        .await
+        .await;
+        core.threshold.store(NO_WAKE, Ordering::Relaxed);
+        result
     }
 
     /// Drops every packet in the ring.
@@ -543,7 +549,7 @@ impl IsoInStream<'_> {
     pub async fn wait_free(&mut self, n: usize) -> Result<(), EndpointDisabledError> {
         let (core, ep) = (self.core, self.ep);
         core.threshold.store(n.max(1) as u32, Ordering::Relaxed);
-        poll_fn(|cx| {
+        let result = poll_fn(|cx| {
             core.waker.register(cx.waker());
             if (core.slot_count() - core.fill()) as usize >= n {
                 Poll::Ready(Ok(()))
@@ -553,7 +559,82 @@ impl IsoInStream<'_> {
                 Poll::Pending
             }
         })
+        .await;
+        core.threshold.store(NO_WAKE, Ordering::Relaxed);
+        result
+    }
+
+    /// The counters since the host last enabled the endpoint.
+    pub fn counters(&self) -> StreamCounters {
+        self.core.counters()
+    }
+}
+
+impl<'d> IsoInStream<'d> {
+    /// A handle that watches this stream from elsewhere, see [`StreamMonitor`].
+    pub fn monitor(&self) -> StreamMonitor<'d> {
+        let ep: &'d EpState = self.ep;
+        StreamMonitor {
+            core: self.core,
+            enabled: &ep.in_enabled,
+            max_packet_size: &ep.in_max_packet_size,
+        }
+    }
+}
+
+impl<'d> IsoOutStream<'d> {
+    /// A handle that watches this stream from elsewhere, see [`StreamMonitor`].
+    pub fn monitor(&self) -> StreamMonitor<'d> {
+        let ep: &'d EpState = self.ep;
+        StreamMonitor {
+            core: self.core,
+            enabled: &ep.out_enabled,
+            max_packet_size: &ep.out_max_packet_size,
+        }
+    }
+}
+
+/// Watches a stream without taking or giving packets: whether the host has enabled the endpoint,
+/// its packet size, and the stream's counters. Its waits share the stream's waker: run them in the
+/// task that uses the stream, or expect extra wakes.
+#[derive(Clone, Copy)]
+pub struct StreamMonitor<'d> {
+    core: &'static StreamCore,
+    enabled: &'d AtomicBool,
+    max_packet_size: &'d AtomicU16,
+}
+
+impl StreamMonitor<'_> {
+    /// Whether the host has enabled the endpoint (selected its alternate setting).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Waits until the host enables the endpoint.
+    pub async fn wait_enabled(&self) {
+        self.wait_for(true).await
+    }
+
+    /// Waits until the host disables the endpoint.
+    pub async fn wait_disabled(&self) {
+        self.wait_for(false).await
+    }
+
+    async fn wait_for(&self, enabled: bool) {
+        poll_fn(|cx| {
+            self.core.waker.register(cx.waker());
+            if self.enabled.load(Ordering::Acquire) == enabled {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
         .await
+    }
+
+    /// The endpoint's max packet size at the speed of the last bus reset.
+    pub fn max_packet_size(&self) -> u16 {
+        self.max_packet_size.load(Ordering::Relaxed)
     }
 
     /// The counters since the host last enabled the endpoint.
@@ -2085,9 +2166,16 @@ where
         let ep = &st.eps[i];
         let hs = high_speed(r);
         let mask = frame_mask(hs);
+        let mps = ep.max_packet_size(Direction::Out);
+        if usize::from(mps) > core.slot_bytes() {
+            error!(
+                "out ep={}: packets of {} bytes don't fit the IsoRing slots; the stream stays off",
+                i, mps
+            );
+            return;
+        }
         core.start(hs, mask);
-        core.armed_xfrsiz
-            .store(ep.max_packet_size(Direction::Out), Ordering::Relaxed);
+        core.armed_xfrsiz.store(mps, Ordering::Relaxed);
         st.mutex.lock(|| {
             core.active.store(true, Ordering::Release);
             let next = r.dsts().read().fnsof().wrapping_add(1) & mask;
@@ -2103,6 +2191,14 @@ where
         let ep = &st.eps[i];
         let hs = high_speed(r);
         let mask = frame_mask(hs);
+        let mps = ep.max_packet_size(Direction::In);
+        if usize::from(mps) > core.slot_bytes() {
+            error!(
+                "in ep={}: packets of {} bytes don't fit the IsoRing slots; the stream stays off",
+                i, mps
+            );
+            return;
+        }
         core.start(hs, mask);
         st.mutex.lock(|| {
             core.active.store(true, Ordering::Release);
@@ -2678,7 +2774,9 @@ where
     M: SharedRawMutex,
 {
     /// Turns this isochronous OUT endpoint into a stream: from now on the interrupt handler
-    /// receives each packet into `ring` and arms the endpoint again at once.
+    /// receives each packet into `ring` and arms the endpoint again at once. The slots must hold
+    /// the endpoint's packets at the top speed; at a speed whose packets don't fit, the stream
+    /// doesn't start.
     ///
     /// Call it before the host enables the endpoint, i.e. before the USB device runs.
     pub fn into_iso_stream<const N: usize, const WORDS: usize>(
@@ -2693,7 +2791,8 @@ where
             !self.state.out_enabled.load(Ordering::Acquire),
             "attach the stream before the host enables the endpoint"
         );
-        let mps = self.info.max_packet_size.max(self.info.full_speed_max_packet_size);
+        // The slots hold packets at the top speed; at another speed `start_*_stream` checks again.
+        let mps = self.info.max_packet_size;
         let core = ring.bind(self.info.interval, mps, Underrun::Zlp);
         self.state
             .out_stream
@@ -2708,7 +2807,8 @@ where
 {
     /// Turns this isochronous IN endpoint into a stream: from now on the interrupt handler sends
     /// each packet from `ring` and arms the next one at once. `underrun` says what goes out when
-    /// the ring is empty.
+    /// the ring is empty. The slots must hold the endpoint's packets at the top speed; at a speed
+    /// whose packets don't fit, the stream doesn't start.
     ///
     /// Call it before the host enables the endpoint, i.e. before the USB device runs.
     pub fn into_iso_stream<const N: usize, const WORDS: usize>(
@@ -2724,7 +2824,8 @@ where
             !self.state.in_enabled.load(Ordering::Acquire),
             "attach the stream before the host enables the endpoint"
         );
-        let mps = self.info.max_packet_size.max(self.info.full_speed_max_packet_size);
+        // The slots hold packets at the top speed; at another speed `start_*_stream` checks again.
+        let mps = self.info.max_packet_size;
         let core = ring.bind(self.info.interval, mps, underrun);
         self.state
             .in_stream

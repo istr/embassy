@@ -21,7 +21,9 @@ pub use embassy_usb_synopsys_otg::Config;
 use embassy_usb_synopsys_otg::dma::{
     Bus as OtgBus, Driver as OtgDriver, Endpoint, OtgInstance, State, StateStorage, on_interrupt as on_interrupt_impl,
 };
-pub use embassy_usb_synopsys_otg::dma::{IsoInStream, IsoOutStream, IsoRing, StreamCounters, Underrun, iso_ring_words};
+pub use embassy_usb_synopsys_otg::dma::{
+    IsoInStream, IsoOutStream, IsoRing, StreamCounters, StreamMonitor, Underrun, iso_ring_words,
+};
 use embassy_usb_synopsys_otg::otg_v1::Otg;
 use embassy_usb_synopsys_otg::otg_v1::vals::Dspd;
 use embassy_usb_synopsys_otg::{In, Out, PhyType};
