@@ -1,4 +1,8 @@
 //! Universal Serial Bus (USB) driver for nRF54LM20A USBHS.
+//!
+//! The core runs on its internal buffer DMA (the `dma` driver of `embassy-usb-synopsys-otg`). An
+//! isochronous endpoint can become a stream that the interrupt handler serves on its own: see
+//! [`IsoRing`].
 
 pub mod vbus_detect;
 
@@ -14,12 +18,13 @@ use embassy_usb_driver::{
     EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError, Event, Unsupported,
 };
 pub use embassy_usb_synopsys_otg::Config;
+use embassy_usb_synopsys_otg::dma::{
+    Bus as OtgBus, Driver as OtgDriver, Endpoint, OtgInstance, State, StateStorage, on_interrupt as on_interrupt_impl,
+};
+pub use embassy_usb_synopsys_otg::dma::{IsoInStream, IsoOutStream, IsoRing, StreamCounters, Underrun, iso_ring_words};
 use embassy_usb_synopsys_otg::otg_v1::Otg;
 use embassy_usb_synopsys_otg::otg_v1::vals::Dspd;
-use embassy_usb_synopsys_otg::{
-    Bus as OtgBus, Driver as OtgDriver, Endpoint, In, OtgInstance, Out, PhyType, State, StateStorage,
-    on_interrupt as on_interrupt_impl,
-};
+use embassy_usb_synopsys_otg::{In, Out, PhyType};
 
 use self::vbus_detect::VbusDetect;
 use crate::interrupt::typelevel::Interrupt;
@@ -53,11 +58,14 @@ pub struct Driver<'d, V: VbusDetect> {
 
 impl<'d, V: VbusDetect> Driver<'d, V> {
     /// Create a new USBHS driver.
+    ///
+    /// `ep_buffer` holds the DMA buffers: one max-size packet for each endpoint and direction, and
+    /// at least 24 bytes for EP0 OUT. Endpoint allocation fails if it is too small.
     pub fn new<T: Instance>(
         _usb: Peri<'d, T>,
         _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         vbus_detect: V,
-        ep_out_buffer: &'d mut [u8],
+        ep_buffer: &'d mut [u8],
         mut config: Config,
     ) -> Self {
         // LM20A VBUS events are handled via VREGUSB instead of the OTG core's session events.
@@ -75,7 +83,7 @@ impl<'d, V: VbusDetect> Driver<'d, V> {
         };
 
         Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
+            inner: OtgDriver::new(ep_buffer, instance, config),
             usb_regs: T::usb_regs(),
             vbus_detect,
             _phantom: PhantomData,
