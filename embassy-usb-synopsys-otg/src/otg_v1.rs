@@ -405,6 +405,12 @@ impl Otg {
         core::assert!(n < 16usize);
         unsafe { Reg::from_ptr(self.ptr.add(0x0910usize + n * 32usize) as _) }
     }
+    #[doc = "Device IN endpoint DMA address register"]
+    #[inline(always)]
+    pub const fn diepdma(self, n: usize) -> Reg<u32, RW> {
+        core::assert!(n < 16usize);
+        unsafe { Reg::from_ptr(self.ptr.add(0x0914usize + n * 32usize) as _) }
+    }
     #[doc = "Device IN endpoint transmit FIFO status register"]
     #[inline(always)]
     pub const fn dtxfsts(self, n: usize) -> Reg<regs::Dtxfsts, R> {
@@ -1490,6 +1496,28 @@ pub mod regs {
         pub fn set_b2bstup(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 6usize)) | (((val as u32) & 0x01) << 6usize);
         }
+        #[doc = "STSPHSRX: status phase received for a control write"]
+        #[inline(always)]
+        pub const fn stsphsrx(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        #[doc = "STSPHSRX: status phase received for a control write"]
+        #[inline(always)]
+        pub fn set_stsphsrx(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
+        }
+        #[doc = "STPKTRX: SETUP packet received (buffer DMA mode)"]
+        #[inline(always)]
+        pub const fn stpktrx(&self) -> bool {
+            let val = (self.0 >> 15usize) & 0x01;
+            val != 0
+        }
+        #[doc = "STPKTRX: SETUP packet received (buffer DMA mode)"]
+        #[inline(always)]
+        pub fn set_stpktrx(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 15usize)) | (((val as u32) & 0x01) << 15usize);
+        }
     }
     impl Default for Doepint {
         #[inline(always)]
@@ -1545,6 +1573,17 @@ pub mod regs {
         #[inline(always)]
         pub fn set_otepdm(&mut self, val: bool) {
             self.0 = (self.0 & !(0x01 << 4usize)) | (((val as u32) & 0x01) << 4usize);
+        }
+        #[doc = "Status phase received for control write mask"]
+        #[inline(always)]
+        pub const fn stsphsrxm(&self) -> bool {
+            let val = (self.0 >> 5usize) & 0x01;
+            val != 0
+        }
+        #[doc = "Status phase received for control write mask"]
+        #[inline(always)]
+        pub fn set_stsphsrxm(&mut self, val: bool) {
+            self.0 = (self.0 & !(0x01 << 5usize)) | (((val as u32) & 0x01) << 5usize);
         }
     }
     impl Default for Doepmsk {
