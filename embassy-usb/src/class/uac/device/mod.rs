@@ -63,6 +63,13 @@ impl<'d, D: Driver<'d>> Feedback<'d, D> {
     pub fn info(&self) -> EndpointInfo {
         self.ep.info()
     }
+
+    /// The endpoint itself, for a use of the driver's own, such as an isochronous stream that the
+    /// driver serves on its own. The value goes as [`Self::write`] encodes it: 16.16 in 4 bytes at
+    /// high speed and above, 10.14 in 3 bytes at full speed.
+    pub fn into_inner(self) -> D::EndpointIn {
+        self.ep
+    }
 }
 
 /// The feedback endpoint's max packet size at `speed`: 10.14 in 3 bytes at full speed, 16.16 in
