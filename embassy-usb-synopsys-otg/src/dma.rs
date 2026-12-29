@@ -1818,7 +1818,11 @@ where
         let r = self.instance.regs;
         self.set_clock_gating(false);
         r.dctl().write(|w| w.set_sdis(true));
-        r.dcfg().write(|w| {
+        // The other fields keep their reset values. One of them is IPGISOCSUPT, which the core needs to
+        // detect a token right after an isochronous OUT packet.
+        r.dcfg().modify(|w| {
+            // Still set if the device was addressed before `disable`.
+            w.set_dad(0);
             w.set_pfivl(vals::Pfivl::FRAME_INTERVAL_80);
             w.set_dspd(self.instance.phy_type.to_dspd());
             if self.config.xcvrdly {
