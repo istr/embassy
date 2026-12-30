@@ -114,11 +114,10 @@ fn event_frame(now: u16, odd: bool, mask: u16) -> u16 {
     }
 }
 
-/// Whether `frame` is the current frame or has passed. A packet is armed at most `interval` frames
-/// ahead, so a frame further ahead than that is one that passed, for example during a suspend.
-fn frame_reached(frame: u16, now: u16, interval: u16, mask: u16) -> bool {
-    let ahead = frame.wrapping_sub(now) & mask;
-    ahead == 0 || ahead > interval
+/// Whether `frame` has passed. A packet is armed at most `interval` frames ahead, so a frame further
+/// ahead than that is one that passed, for example during a suspend.
+fn frame_passed(frame: u16, now: u16, interval: u16, mask: u16) -> bool {
+    frame.wrapping_sub(now) & mask > interval
 }
 
 fn set_out_parity(w: &mut regs::Doepctl, frame: u16) {
@@ -1232,24 +1231,25 @@ fn in_stopped<M: SharedRawMutex>(r: Otg, st: &State<'_, M>, i: usize) {
     ep.in_waker.wake();
 }
 
-/// At the periodic frame interval: an isochronous IN endpoint still holds the packet of a frame
-/// that ends now. Start its requeue.
+/// At the periodic frame interval an isochronous IN endpoint is still armed. Start the requeue of a
+/// packet whose frame has passed.
+///
+/// The interrupt also comes while the packet is armed for the next frame, as it normally is by then.
+/// If the handler runs only after that frame has begun, the packet is due but not yet polled: it must
+/// stay. A packet that the host did not collect therefore waits one frame more for its requeue.
 fn incomplete_iso_in<M: SharedRawMutex>(r: Otg, st: &State<'_, M>) {
     let dsts = r.dsts().read();
     let now = dsts.fnsof();
     let mask = frame_mask(dsts.enumspd() == vals::Dspd::HIGH_SPEED);
-    let odd = now & 1 == 1;
     for i in 1..st.endpoint_count() {
         let ep = &st.eps[i];
         if !ep.is_iso(Direction::In) {
             continue;
         }
         st.mutex.lock(|| {
-            let ctl = r.diepctl(i).read();
-            if !ctl.epena()
-                || ctl.eonum_dpid() != odd
+            if !r.diepctl(i).read().epena()
                 || ep.in_seq.load(Ordering::Acquire) != SEQ_IDLE
-                || !frame_reached(
+                || !frame_passed(
                     ep.iso_in_frame.load(Ordering::Relaxed),
                     now,
                     ep.iso_in_interval.load(Ordering::Relaxed),
@@ -3181,12 +3181,12 @@ mod tests {
         assert_eq!(event_frame(11, false, mask), 10);
         assert_eq!(event_frame(0, true, mask), mask);
         // Armed for the current frame, for a later one, or for one that passed.
-        assert!(frame_reached(5, 5, 1, mask));
-        assert!(!frame_reached(6, 5, 1, mask));
-        assert!(!frame_reached(13, 5, 8, mask));
-        assert!(frame_reached(4, 5, 8, mask));
-        assert!(!frame_reached(2, mask - 2, 8, mask));
-        assert!(frame_reached(mask, 1, 8, mask));
+        assert!(!frame_passed(5, 5, 1, mask));
+        assert!(!frame_passed(6, 5, 1, mask));
+        assert!(!frame_passed(13, 5, 8, mask));
+        assert!(frame_passed(4, 5, 8, mask));
+        assert!(!frame_passed(2, mask - 2, 8, mask));
+        assert!(frame_passed(mask, 0, 1, mask));
     }
 
     #[test]
