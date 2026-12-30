@@ -325,6 +325,18 @@ impl StreamCore {
         }
     }
 
+    /// IN: drops the packets still queued from before the host enabled the endpoint. The application
+    /// goes on queueing between the host's last poll and the disable, so up to a whole ring of them
+    /// would go out at the head of the next stream. With [`Underrun::Repeat`] the last packet is a
+    /// standing value, and stays.
+    ///
+    /// Call it while the endpoint has no armed packet.
+    fn drop_stale(&self) {
+        if self.underrun() != Underrun::Repeat {
+            self.tail.store(self.head.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
     fn counters(&self) -> StreamCounters {
         StreamCounters {
             packets: self.packets.load(Ordering::Relaxed),
@@ -2205,6 +2217,7 @@ where
         }
         core.start(hs, mask);
         st.mutex.lock(|| {
+            core.drop_stale();
             core.active.store(true, Ordering::Release);
             let next = r.dsts().read().fnsof().wrapping_add(1) & mask;
             arm_in_stream(r, ep, i, core, next);
@@ -3219,6 +3232,21 @@ mod tests {
         assert_eq!(rx.available(), 1);
         assert_eq!(rx.recv(|data, frame| (data.to_vec(), frame)), Some((vec![1, 2, 3], 77)));
         assert_eq!(rx.available(), 0);
+    }
+
+    #[test]
+    fn a_new_in_stream_does_not_send_packets_of_the_one_before() {
+        let ep: &'static EpState = Box::leak(Box::new(EpState::new()));
+        for (underrun, left) in [(Underrun::Silence(8), 0), (Underrun::Zlp, 0), (Underrun::Repeat, 4)] {
+            let ring: &'static IsoRing<4, 2> = Box::leak(Box::new(IsoRing::new()));
+            let core = ring.bind(EndpointInterval::from_microframes(1), 8, underrun);
+            let mut tx = IsoInStream { core, ep };
+            while tx.send(|b| b.len()) {}
+            core.drop_stale();
+            assert_eq!(core.fill(), left);
+            // The next packet goes behind what is left.
+            assert_eq!(tx.send(|_| 3), left == 0);
+        }
     }
 
     #[test]
