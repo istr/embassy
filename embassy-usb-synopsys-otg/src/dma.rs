@@ -782,6 +782,24 @@ impl EpState {
             .is_some_and(|ep| ep.ep_type == EndpointType::Isochronous)
     }
 
+    /// Whether OUT is armed, and the length of the packet that waits, or [`NO_LEN`].
+    ///
+    /// The flag is read first. The interrupt handler clears it and sets the length in one go, so
+    /// "not armed" and then "no packet" means that nothing is under way, and the caller may arm.
+    /// In the other order, a packet that comes between the two reads looks the same, and arming
+    /// throws it away.
+    fn out_state(&self) -> (bool, u16) {
+        self.out_state_with(|| ())
+    }
+
+    /// [`Self::out_state`], with something that happens between the two reads.
+    #[inline(always)]
+    fn out_state_with(&self, between: impl FnOnce()) -> (bool, u16) {
+        let armed = self.out_armed.load(Ordering::Acquire);
+        between();
+        (armed, self.out_len.load(Ordering::Acquire))
+    }
+
     /// Forgets every transfer, for a bus reset or the loss of VBUS.
     fn forget(&self) {
         self.out_len.store(NO_LEN, Ordering::Release);
@@ -2634,7 +2652,7 @@ where
         let len = self
             .abortable(poll_fn(|cx| {
                 ep.out_waker.register(cx.waker());
-                let len = ep.out_len.load(Ordering::Acquire);
+                let (armed, len) = ep.out_state();
                 if len != NO_LEN {
                     ep.out_len.store(NO_LEN, Ordering::Release);
                     let n = usize::from(len);
@@ -2647,7 +2665,7 @@ where
                     buf[..n].copy_from_slice(src);
                     return Poll::Ready(Ok(len));
                 }
-                if !ep.out_armed.load(Ordering::Acquire) {
+                if !armed {
                     self.arm_ep0_out(true);
                 }
                 Poll::Pending
@@ -2697,12 +2715,12 @@ where
         let result = self
             .abortable(poll_fn(|cx| {
                 ep_out.out_waker.register(cx.waker());
-                let len = ep_out.out_len.load(Ordering::Acquire);
+                let (armed, len) = ep_out.out_state();
                 if len != NO_LEN {
                     ep_out.out_len.store(NO_LEN, Ordering::Release);
                     return Poll::Ready(if len == 0 { Ok(()) } else { Err(EndpointDisabledError) });
                 }
-                if !ep_out.out_armed.load(Ordering::Acquire) {
+                if !armed {
                     self.arm_ep0_out(true);
                 }
                 Poll::Pending
@@ -2990,11 +3008,11 @@ where
                 if !ep.out_enabled.load(Ordering::Acquire) {
                     return Poll::Ready(Err(EndpointError::Disabled));
                 }
-                let len = ep.out_len.load(Ordering::Acquire);
+                let (armed, len) = ep.out_state();
                 if len != NO_LEN {
                     return Poll::Ready(Ok(usize::from(len)));
                 }
-                if !ep.out_armed.load(Ordering::Acquire) {
+                if !armed {
                     self.mutex.lock(|| {
                         if !r.doepctl(i).read().epena() {
                             let frame =
@@ -3125,6 +3143,20 @@ mod tests {
             hclk_gating: false,
             calculate_trdt_fn: |_| 0,
         }
+    }
+
+    #[test]
+    fn a_packet_between_the_two_reads_is_not_taken_for_an_idle_endpoint() {
+        let ep = EpState::new();
+        assert_eq!(ep.out_state(), (false, NO_LEN));
+        ep.out_armed.store(true, Ordering::Release);
+        let (armed, len) = ep.out_state_with(|| {
+            // What the interrupt handler does for a received packet.
+            ep.out_armed.store(false, Ordering::Release);
+            ep.out_len.store(2, Ordering::Release);
+        });
+        assert!(armed || len != NO_LEN, "the caller would arm again and lose the packet");
+        assert_eq!(ep.out_state(), (false, 2));
     }
 
     #[test]
